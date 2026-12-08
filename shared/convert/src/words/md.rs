@@ -485,6 +485,7 @@ pub fn doc_to_blocks(doc: &[Node], lang: &str) -> Vec<Block> {
                 alt: alt.clone(),
                 width: None,
                 height: None,
+                ppr: String::new(),
             }),
             Node::Locked { lid, kind, .. } => out.push(Block::Locked {
                 id: *lid,
@@ -492,6 +493,8 @@ pub fn doc_to_blocks(doc: &[Node], lang: &str) -> Vec<Block> {
                 text: String::new(),
                 style: None,
                 rows: Vec::new(),
+                page_break: false,
+                ppr: String::new(),
             }),
             Node::Table { tid, tblpr, grid, rows } => {
                 out.push(Block::Table { id: *tid, tblpr: tblpr.clone(), grid: grid.clone(), rows: table_rows(rows) })

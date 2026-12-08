@@ -53,6 +53,7 @@ const blockAttrs = (p) => ({
   lh: p.line != null ? p.line / 240 : null,
   pid: p.id ?? null,
   ppr: p.ppr || '',
+  pageBreak: !!p.page_break,
 });
 function textblock(p) {
   const attrs = blockAttrs(p);
@@ -138,7 +139,15 @@ export function blocksToDoc(blocks, T = (s) => s, comments = []) {
     if (b.type === 'para') out.push(textblock(b));
     else if (b.type === 'image')
       out.push(
-        N.image.create({ src: b.src || 'docx:' + b.rel, alt: b.alt || '', iid: b.id ?? null, rel: b.rel ?? null })
+        N.image.create({
+          src: b.src || 'docx:' + b.rel,
+          alt: b.alt || '',
+          iid: b.id ?? null,
+          rel: b.rel ?? null,
+          w: b.width ?? null,
+          h: b.height ?? null,
+          ppr: b.ppr || '',
+        })
       );
     else if (b.type === 'locked')
       out.push(
@@ -148,6 +157,8 @@ export function blocksToDoc(blocks, T = (s) => s, comments = []) {
           text: lockedLabel(b, T),
           style: b.style || null,
           rows: b.rows && b.rows.length ? b.rows : null,
+          pageBreak: !!b.page_break,
+          ppr: b.ppr || '',
         })
       );
     else if (b.type === 'table') out.push(tableNode(b, b.id ?? null));
@@ -205,6 +216,7 @@ function paraOf(node, list) {
   if (a.lh != null) p.line = Math.round(a.lh * 240);
   if (list) p.list = list;
   if (a.ppr) p.ppr = a.ppr;
+  if (a.pageBreak) p.page_break = true;
   const spans = spansOf(node);
   if (spans.length) p.comments = spans;
   return p;
@@ -304,6 +316,7 @@ export function docToBlocks(doc, T = (s) => s) {
         b.width = n.attrs.w;
         b.height = n.attrs.h;
       }
+      if (n.attrs.ppr) b.ppr = n.attrs.ppr;
       out.push(b);
     } else if (n.type === N.doc_locked) out.push({ type: 'locked', id: n.attrs.lid, kind: n.attrs.kind });
     // a Markdown divider: in Word, an empty paragraph with a line under it
