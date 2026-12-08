@@ -1,6 +1,7 @@
 // The document's shape: only what the toolbar groups can make. No DOM at import time, so tests can use it under Node.
 import { Schema } from 'prosemirror-model';
 import { tableNodes } from 'prosemirror-tables';
+import { paraInlineStyle, rxInlineStyle, readableColor } from './word-layout.js';
 
 export const DEFAULT_SIZE = 17,
   DEFAULT_LH = 1.7;
@@ -15,11 +16,20 @@ export const ALERT_TITLE = {
   caution: '注意::提示框',
 };
 // `pid` and `ppr`: which paragraph of a Word file this is, and its properties the toolbar doesn't know about, carried unread
-const blockAttrs = { align: { default: null }, lh: { default: null }, pid: { default: null }, ppr: { default: '' } };
+const blockAttrs = {
+  align: { default: null },
+  lh: { default: null },
+  pid: { default: null },
+  ppr: { default: '' },
+  pageBreak: { default: false },
+};
 const readBlock = (dom) => ({ align: dom.style.textAlign || null, lh: parseFloat(dom.style.lineHeight) || null });
-const blockStyle = (a) => {
-  const s = (a.align ? `text-align:${a.align};` : '') + (a.lh ? `line-height:${a.lh};` : '');
-  return s ? { style: s } : {};
+const blockStyle = (a, isHeading = false) => {
+  const s = paraInlineStyle(a, isHeading);
+  const out = {};
+  if (s) out.style = s;
+  if (a.pageBreak) out['data-page-break'] = '1';
+  return out;
 };
 
 // a picture's address stays as the file wrote it; only what the page loads goes through this
@@ -32,8 +42,7 @@ export const setImageResolver = (fn) => {
 export const COLOR_HEX = { gray: '75716B', red: 'B3261E', blue: '1F4FA8', green: '2C6E49' };
 const colorCss = (c) => {
   if (!c.startsWith('#')) return `var(--c-${c})`;
-  const v = parseInt(c.slice(1), 16);
-  return ((v >> 16) & 255) < 48 && ((v >> 8) & 255) < 48 && (v & 255) < 48 ? 'var(--text)' : c;
+  return readableColor(c);
 };
 
 // a Word cell's properties travel unread; a cell merged down also keeps, as the file has them, the cells that continue
@@ -78,7 +87,7 @@ export const schema = new Schema({
         tag: 'h' + level,
         getAttrs: (d) => ({ ...readBlock(d), level }),
       })),
-      toDOM: (n) => ['h' + n.attrs.level, blockStyle(n.attrs), 0],
+      toDOM: (n) => ['h' + n.attrs.level, blockStyle(n.attrs, true), 0],
     },
     // how a Markdown file wrote its list (marker, first number, blank lines between items) travels with the list
     bullet_list: {
@@ -139,6 +148,7 @@ export const schema = new Schema({
         rel: { default: null },
         w: { default: null },
         h: { default: null },
+        ppr: { default: '' },
       },
       parseDOM: [
         {
@@ -146,7 +156,16 @@ export const schema = new Schema({
           getAttrs: (d) => ({ src: d.dataset.src || d.getAttribute('src'), alt: d.getAttribute('alt') || '' }),
         },
       ],
-      toDOM: (n) => ['img', { src: showImage(n.attrs.src), alt: n.attrs.alt, 'data-src': n.attrs.src }],
+      toDOM: (n) => {
+        const attrs = { src: showImage(n.attrs.src), alt: n.attrs.alt, 'data-src': n.attrs.src };
+        const styleParts = [];
+        if (n.attrs.w) styleParts.push(`width:min(100%, ${n.attrs.w}px)`);
+        const ps = n.attrs.ppr ? paraInlineStyle({ ppr: n.attrs.ppr }, false) : '';
+        if (ps.includes('text-align:center')) styleParts.push('margin-left:auto;margin-right:auto');
+        else if (ps.includes('text-align:right')) styleParts.push('margin-left:auto;margin-right:0');
+        if (styleParts.length) attrs.style = styleParts.join(';');
+        return ['img', attrs];
+      },
     },
     ...wordTables,
     // what a Word file holds that can't be edited here: shown, kept exactly, and never removed
@@ -160,17 +179,23 @@ export const schema = new Schema({
         text: { default: '' },
         style: { default: null },
         rows: { default: null },
+        pageBreak: { default: false },
+        ppr: { default: '' },
       },
       leafText: (n) => n.attrs.text || '',
       toDOM: (n) => {
         const cls = 'doc-locked' + (n.attrs.style ? ' ' + n.attrs.style : '');
+        const domAttrs = { class: cls };
+        if (n.attrs.pageBreak) domAttrs['data-page-break'] = '1';
+        const s = n.attrs.ppr ? paraInlineStyle({ ppr: n.attrs.ppr }, !!n.attrs.style) : '';
+        if (s) domAttrs.style = s;
         if (n.attrs.rows)
           return [
             'div',
-            { class: cls },
+            domAttrs,
             ['table', ['tbody', ...n.attrs.rows.map((r) => ['tr', ...r.map((c) => ['td', c])])]],
           ];
-        return ['div', { class: cls }, n.attrs.text];
+        return ['div', domAttrs, n.attrs.text];
       },
     },
     text: { group: 'inline' },
@@ -194,7 +219,10 @@ export const schema = new Schema({
       attrs: { id: {} },
       excludes: '',
       parseDOM: [{ tag: 'span[data-rx]', getAttrs: (d) => ({ id: +d.dataset.rx }) }],
-      toDOM: (m) => ['span', { 'data-rx': m.attrs.id }, 0],
+      toDOM: (m) => {
+        const s = rxInlineStyle(m.attrs.id);
+        return ['span', s ? { 'data-rx': m.attrs.id, style: s } : { 'data-rx': m.attrs.id }, 0];
+      },
     },
     size: {
       attrs: { px: {} },

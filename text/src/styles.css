@@ -154,16 +154,16 @@ svg.i .dt { stroke-width: 3; }
 .cgoto.on { opacity: 1; pointer-events: auto; transform: none; }
 .go-hint { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 
-/* the column: 640px in both views, so switching to pages never rewraps a line */
+/* the column: 640px by default, or the Word file's page width & margins when opened */
 .scroll { position: absolute; inset: 0; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--tool) transparent; transition: background-color var(--t-3) var(--e-out), padding var(--t-3) var(--e-out); }
 /* Text's stage is the page inside the scroller, not the family's stage over the whole window (shared/web/family.css),
    so none of that one's placing applies */
-.stage { position: relative; box-sizing: border-box; width: 794px; max-width: 100%; margin: 0 auto; padding: calc(var(--chrome-h) + 56px) max(20px, min(77px, calc((100% - 640px) / 2))) 38vh; transition: padding var(--t-3) var(--e-out), margin var(--t-3) var(--e-out), background-color var(--t-3) var(--e-out); }
+.stage { position: relative; box-sizing: border-box; width: var(--page-w, 794px); max-width: 100%; margin: 0 auto; padding: calc(var(--chrome-h) + 56px) max(20px, min(var(--page-pad-r, 77px), calc((100% - var(--page-body-w, 640px)) / 2))) 38vh max(20px, min(var(--page-pad-l, 77px), calc((100% - var(--page-body-w, 640px)) / 2))); transition: padding var(--t-3) var(--e-out), margin var(--t-3) var(--e-out), background-color var(--t-3) var(--e-out); }
 .scroll > .stage { top: auto; right: auto; bottom: auto; left: auto; overflow: visible; scrollbar-width: auto; scrollbar-color: auto; }
 .paged .scroll { background: var(--tool); }
-.paged .stage { min-width: 794px; max-width: none; margin-block: calc(var(--chrome-h) + 28px) 28px; padding: 96px 77px var(--foot, 96px); background: var(--bg); }
+.paged .stage { min-width: var(--page-w, 794px); max-width: none; margin-block: calc(var(--chrome-h) + 28px) 28px; padding: var(--page-top, 96px) var(--page-pad-r, 77px) var(--foot, var(--page-bot, 96px)) var(--page-pad-l, 77px); background: var(--bg); }
 
-.ProseMirror { position: relative; z-index: 1; outline: none; white-space: pre-wrap; white-space: break-spaces; word-wrap: break-word; font-size: 17px; line-height: 1.7; color: var(--body); caret-color: transparent; animation: page-in var(--t-3) var(--e-out); font-feature-settings: "liga" 0; }
+.ProseMirror { position: relative; z-index: 1; outline: none; white-space: pre-wrap; white-space: break-spaces; word-wrap: break-word; font-size: 17px; line-height: 1.7; color: var(--body); caret-color: transparent; animation: page-in var(--t-3) var(--e-out); font-feature-settings: "liga" 0; tab-size: 4; }
 @keyframes page-in { from { opacity: 0; transform: translateY(8px); } }
 .ProseMirror ::selection { background: transparent; }
 .ProseMirror p { margin: 0 0 .85em; }
@@ -176,6 +176,8 @@ svg.i .dt { stroke-width: 3; }
 .ProseMirror h4 { font-size: 17px; line-height: 1.7; }
 .ProseMirror h5, .ProseMirror h6 { font-size: 15px; line-height: 1.55; }
 .ProseMirror strong { font-weight: 600; color: var(--text); }
+.ProseMirror td[style*="color:#1a1a1a"] strong, .ProseMirror th[style*="color:#1a1a1a"] strong,
+.ProseMirror td[style*="color:#f5f5f5"] strong, .ProseMirror th[style*="color:#f5f5f5"] strong { color: inherit; }
 /* inline code: the code view's face at the table's size, on a light block */
 .ProseMirror code { padding: 1px 4px; border-radius: 4px; background: var(--tool); font-family: var(--font-mono); font-size: 15px; color: var(--text); font-variant-ligatures: none; }
 /* a divider: the table's line, the table's space below on both sides */
@@ -217,9 +219,11 @@ svg.i .dt { stroke-width: 3; }
 .ProseMirror img { display: block; width: 100%; height: auto; border-radius: 10px; margin: .4em 0 1.1em; }
 .ProseMirror-selectednode img, img.ProseMirror-selectednode { outline: 2px solid var(--text); outline-offset: 2px; }
 .ProseMirror table { width: 100%; margin: .3em 0 1.3em; border-collapse: collapse; table-layout: fixed; font-size: 15px; line-height: 1.55; }
-/* a line round every cell: a merged cell only has lines on its own edge, so its reach shows */
+/* a line round every cell: a merged cell only has lines on its own edge, so its reach shows.
+   Word tables that specify tblBorders/tblStyle override these defaults via inline styles. */
 .ProseMirror th, .ProseMirror td { position: relative; box-sizing: border-box; padding: 9px 12px; text-align: left; vertical-align: top; border: 1px solid var(--tool); }
 .ProseMirror th { font-weight: 600; color: var(--text); border-bottom-color: var(--text); }
+.ProseMirror table[data-word-borders="1"] th { font-weight: inherit; color: inherit; border-bottom-color: inherit; }
 .ProseMirror th p, .ProseMirror td p { margin: 0; }
 .ProseMirror .selectedCell { background: var(--sel); }
 .ProseMirror .ProseMirror-separator { display: inline !important; border: none !important; margin: 0 !important; }
@@ -359,7 +363,7 @@ svg.i .dt { stroke-width: 3; }
 /* something off with the file: a third row of the same glass, which opens and closes */
 .has-notice .codehost .cm-scroller { padding-top: calc(var(--head-h) + 48px); }
 .has-notice .stage { padding-top: calc(var(--chrome-h) + 104px); }
-.has-notice.paged .stage { padding-top: 96px; margin-top: calc(var(--chrome-h) + 76px); }
+.has-notice.paged .stage { padding-top: var(--page-top, 96px); margin-top: calc(var(--chrome-h) + 76px); }
 .locked .bar { opacity: .4; pointer-events: none; }
 .fi.is-inkfall > input { color: transparent; caret-color: transparent; }
 .caret.is-off, .cm-dcaret.is-off { animation: none !important; opacity: 0 !important; }

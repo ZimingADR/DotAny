@@ -25,6 +25,14 @@ import { os } from '@dotany/web/keys.js';
 import { T } from './i18n.js';
 import { ICON } from './icons.js';
 import { schema, DEFAULT_SIZE, DEFAULT_LH, ALERT_TITLE, columnShares } from './schema.js';
+import {
+  pageDimensions,
+  resolveTableStyle,
+  resolveCellStyle,
+  resolveParaStyle,
+  emptyLayout,
+  halfPtToPx,
+} from './word-layout.js';
 import { docFindPlugin } from './doc-find.js';
 import { commentsPlugin, canComment, startComment } from './doc-comments.js';
 import { linkRanges } from './markdown.js';
@@ -318,10 +326,16 @@ const linksPlugin = new Plugin({
 
 // ---------- page view: a gap opens between blocks at each A4 sheet's end ----------
 const pageKey = new PluginKey('pages');
-const SHEET = 1123,
-  MARGIN_Y = 96,
-  GAP = 28,
-  BODY = SHEET - MARGIN_Y * 2;
+const GAP = 28;
+let pageGeom = pageDimensions(emptyLayout());
+const applyPageVars = () => {
+  stage.style.setProperty('--page-w', pageGeom.width + 'px');
+  stage.style.setProperty('--page-pad-l', pageGeom.left + 'px');
+  stage.style.setProperty('--page-pad-r', pageGeom.right + 'px');
+  stage.style.setProperty('--page-top', pageGeom.top + 'px');
+  stage.style.setProperty('--page-bot', pageGeom.bottom + 'px');
+  stage.style.setProperty('--page-body-w', Math.max(320, pageGeom.width - pageGeom.left - pageGeom.right) + 'px');
+};
 const breakWidget = (b) =>
   Decoration.widget(
     b.pos,
@@ -331,13 +345,20 @@ const breakWidget = (b) =>
         no = el('div', 'pb-no', String(b.page));
       d.style.height = b.height + 'px';
       // a sheet's edge is the sheet's, even when the words here are indented
-      gap.style.left = -(77 + b.indent) + 'px';
+      gap.style.left = -(pageGeom.left + b.indent) + 'px';
+      gap.style.right = -(pageGeom.right - b.indent) + 'px';
+      gap.style.bottom = pageGeom.top + 'px';
       no.style.left = -b.indent + 'px';
+      no.style.bottom = pageGeom.top + GAP + Math.max(24, pageGeom.bottom - 56) + 'px';
       d.contentEditable = 'false';
       d.append(no, gap);
       return d;
     },
-    { side: -1, key: `pb-${b.page}-${b.pos}-${b.height}-${b.indent}`, ignoreSelection: true }
+    {
+      side: -1,
+      key: `pb-${b.page}-${b.pos}-${b.height}-${b.indent}-${pageGeom.left}-${pageGeom.right}-${pageGeom.top}`,
+      ignoreSelection: true,
+    }
   );
 const lockedIds = (doc) => {
   const ids = [];
@@ -369,6 +390,46 @@ const pagePlugin = new Plugin({
   },
   props: { decorations: (s) => pageKey.getState(s) },
 });
+const tableStyleKey = new PluginKey('tableStyles');
+function tableCellDecorations(doc) {
+  const decos = [];
+  doc.descendants((node, pos) => {
+    if (node.type !== N.table) return true;
+    const tblInfo = resolveTableStyle(node.attrs.tblpr);
+    const map = TableMap.get(node);
+    const seen = new Set();
+    for (let i = 0; i < map.map.length; i++) {
+      const offset = map.map[i];
+      if (seen.has(offset)) continue;
+      seen.add(offset);
+      const cell = node.nodeAt(offset);
+      if (!cell) continue;
+      const rect = map.findCell(offset);
+      const css = resolveCellStyle(cell.attrs.tcpr, tblInfo, {
+        isFirstRow: rect.top === 0,
+        isLastRow: rect.bottom === map.height,
+        isFirstCol: rect.left === 0,
+        isLastCol: rect.right === map.width,
+      });
+      if (css) {
+        const from = pos + 1 + offset;
+        decos.push(Decoration.node(from, from + cell.nodeSize, { style: css }));
+      }
+    }
+    return false;
+  });
+  return decos.length ? DecorationSet.create(doc, decos) : DecorationSet.empty;
+}
+const tableStylePlugin = new Plugin({
+  key: tableStyleKey,
+  state: {
+    init: (_, state) => tableCellDecorations(state.doc),
+    apply(tr, set) {
+      return tr.docChanged ? tableCellDecorations(tr.doc) : set;
+    },
+  },
+  props: { decorations: (s) => tableStyleKey.getState(s) },
+});
 
 const SIZES = [13, 15, 17, 20, 24, 32];
 const COLORS = [
@@ -390,13 +451,29 @@ const BOLD = ICON.bold;
 const ITALIC = ICON.italic;
 const UNDER = ICON.underline;
 const mark = (type) => () => toggleMark(type)(view.state, view.dispatch);
-const curLh = () => view.state.selection.$from.parent.attrs.lh || DEFAULT_LH;
-const curAlign = () => view.state.selection.$from.parent.attrs.align || 'left';
+const curParaStyle = () => (app.kind === 'doc' ? resolveParaStyle(view.state.selection.$from.parent.attrs) : null);
+const curLh = () => {
+  const attrs = view.state.selection.$from.parent.attrs;
+  if (attrs.lh != null) return attrs.lh;
+  const s = curParaStyle();
+  if (s && s.line != null) return Math.round((s.line / 240) * 10) / 10;
+  return DEFAULT_LH;
+};
+const curAlign = () => {
+  const attrs = view.state.selection.$from.parent.attrs;
+  if (attrs.align) return attrs.align;
+  const s = curParaStyle();
+  return (s && s.align) || 'left';
+};
 const curColor = () => markValue(view.state, M.color, 'c') || '';
-const curSize = () =>
-  markValue(view.state, M.size, 'px')
-  || { h1: 40, h2: 26, h3: 20, h5: 15, h6: 15 }[blockKind(view.state)]
-  || DEFAULT_SIZE;
+const curSize = () => {
+  const explicit = markValue(view.state, M.size, 'px');
+  if (explicit != null) return explicit;
+  const kind = blockKind(view.state);
+  const s = curParaStyle();
+  if (s && s.rpr && s.rpr.sz != null) return Math.round(halfPtToPx(s.rpr.sz) * 10) / 10;
+  return { h1: 40, h2: 26, h3: 20, h5: 15, h6: 15 }[kind] || DEFAULT_SIZE;
+};
 const openColor = (b) => openPop(b, COLORS, curColor(), (v) => setValueMark(M.color, v ? { c: v } : null)(view));
 
 const segs = [
@@ -864,6 +941,9 @@ function schedulePages() {
 function computePages() {
   const { state } = view,
     list = [];
+  pageGeom = pageDimensions();
+  applyPageVars();
+  const BODY = Math.max(240, pageGeom.height - pageGeom.top - pageGeom.bottom);
   let pageStart = null,
     page = 1,
     lastBottom = 0;
@@ -879,12 +959,12 @@ function computePages() {
     return y - base.top - shift;
   };
   const gapAt = (pos, atTop, left) => {
-    const rest = BODY - (atTop - pageStart);
+    const rest = Math.max(0, BODY - (atTop - pageStart));
     list.push({
       pos,
       page,
       indent: Math.round(left - base.left),
-      height: Math.round(rest + MARGIN_Y + GAP + MARGIN_Y),
+      height: Math.round(rest + pageGeom.bottom + GAP + pageGeom.top),
     });
     page++;
     pageStart = atTop;
@@ -910,6 +990,10 @@ function computePages() {
     const top = natural(r.top),
       bottom = natural(r.bottom);
     if (pageStart == null) pageStart = top;
+    // Explicit hard page break or w:pageBreakBefore starts a new page before this block.
+    if ((node.attrs.pageBreak || dom.dataset.pageBreak === '1') && top > pageStart) {
+      gapAt(pos, top, r.left);
+    }
     if (bottom - pageStart > BODY) {
       if (atomic) {
         if (top > pageStart) gapAt(pos, top, r.left);
@@ -943,7 +1027,10 @@ function computePages() {
     return true;
   });
   pages = page;
-  stage.style.setProperty('--foot', Math.max(MARGIN_Y, BODY - (lastBottom - (pageStart || 0)) + MARGIN_Y) + 'px');
+  stage.style.setProperty(
+    '--foot',
+    Math.max(pageGeom.bottom, BODY - (lastBottom - (pageStart || 0)) + pageGeom.bottom) + 'px'
+  );
   lastNo.textContent = String(page);
   view.dispatch(view.state.tr.setMeta(pageKey, { breaks: list }).setMeta('addToHistory', false));
   syncCount();
@@ -992,17 +1079,27 @@ class TableView {
     this.layout();
   }
   layout() {
-    const shares = columnShares(this.node.attrs.grid, TableMap.get(this.node).width) || [];
+    const map = TableMap.get(this.node);
+    const shares = columnShares(this.node.attrs.grid, map.width) || [];
     const key = shares.join();
-    if (key === this.key) return;
-    this.key = key;
-    this.cols.replaceChildren(
-      ...shares.map((s) => {
-        const col = document.createElement('col');
-        col.style.width = s * 100 + '%';
-        return col;
-      })
-    );
+    if (key !== this.key) {
+      this.key = key;
+      this.cols.replaceChildren(
+        ...shares.map((s) => {
+          const col = document.createElement('col');
+          col.style.width = s * 100 + '%';
+          return col;
+        })
+      );
+    }
+    const tblInfo = resolveTableStyle(this.node.attrs.tblpr);
+    const tblKey = tblInfo.tableStyle + '|' + (tblInfo.hasWordBorders ? '1' : '0');
+    if (tblKey !== this.tblKey) {
+      this.tblKey = tblKey;
+      this.dom.style.cssText = tblInfo.tableStyle;
+      if (tblInfo.hasWordBorders) this.dom.dataset.wordBorders = '1';
+      else delete this.dom.dataset.wordBorders;
+    }
   }
   update(node) {
     if (node.type !== this.node.type) return false;
@@ -1234,6 +1331,7 @@ view = new EditorView(editorHost, {
       tableEditing(),
       tasksPlugin,
       pagePlugin,
+      tableStylePlugin,
       docFindPlugin,
       linksPlugin,
       commentsPlugin,
@@ -1331,6 +1429,8 @@ function pasteAsText(v, e) {
 // a new file or a reloaded one starts with a clean undo history; the editor's plugins stay
 export function showDoc(doc) {
   app.switching = true;
+  pageGeom = pageDimensions();
+  applyPageVars();
   const next = EditorState.create({ doc, plugins: view.state.plugins });
   view.updateState(next.apply(next.tr.setSelection(TextSelection.atStart(doc))));
   app.switching = false;

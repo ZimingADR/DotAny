@@ -130,8 +130,20 @@ fn para_props(para: &Para, ctx: &Context) -> String {
     let mut items = children_of(&para.ppr);
     let gone = |items: &mut Vec<(String, String)>, name: &str| items.retain(|(n, _)| n != name);
     if let Some(style) = &para.style {
-        gone(&mut items, "pStyle");
-        items.push(("pStyle".into(), format!("<w:pStyle w:val=\"{}\"/>", escape_attr(&style_id(ctx.styles, style)))));
+        // Keep the existing heading styleId if one was preserved in ppr, rather than overwriting with id_of[level].
+        let has_matching = items.iter().any(|(n, raw)| {
+            n == "pStyle"
+                && xml::parse(&format!("<x>{raw}</x>"))
+                    .and_then(|x| x.child("w:pStyle")?.attr("w:val"))
+                    .is_some_and(|v| ctx.styles.heading_of.get(&v).is_some_and(|l| format!("h{l}") == *style))
+        });
+        if !has_matching {
+            gone(&mut items, "pStyle");
+            items.push((
+                "pStyle".into(),
+                format!("<w:pStyle w:val=\"{}\"/>", escape_attr(&style_id(ctx.styles, style))),
+            ));
+        }
     }
     if let Some(list) = &para.list {
         let num = list.num.or_else(|| list.new.and_then(|k| ctx.new_lists.get(&k).copied()));
@@ -628,7 +640,8 @@ impl Docx {
                     && p.style.is_none()
                     && p.align.is_none()
                     && p.line.is_none()
-                    && p.list.is_none() =>
+                    && p.list.is_none()
+                    && p.ppr.is_empty() =>
             {
                 &[]
             }
@@ -734,8 +747,8 @@ impl Docx {
                             },
                         )
                     }
-                    Block::Image { src, alt, width, height, .. } => {
-                        let raw = parts.picture(src.as_deref().unwrap_or(""), alt, *width, *height, base_dir)?;
+                    Block::Image { src, alt, width, height, ppr, .. } => {
+                        let raw = parts.picture(src.as_deref().unwrap_or(""), alt, *width, *height, ppr, base_dir)?;
                         (
                             raw.clone(),
                             Stored {
@@ -1006,6 +1019,7 @@ impl<'a> Parts<'a> {
         alt: &str,
         width: Option<u32>,
         height: Option<u32>,
+        ppr: &str,
         base_dir: Option<&Path>,
     ) -> Result<String, String> {
         let (bytes, ext) = picture_bytes(src, base_dir).ok_or("picture can't be read")?;
@@ -1033,8 +1047,9 @@ impl<'a> Parts<'a> {
         };
         let pic_id = 100_000 + (sum % 800_000);
         let alt = escape_attr(alt);
+        let ppr_xml = if ppr.is_empty() { String::new() } else { format!("<w:pPr>{ppr}</w:pPr>") };
         Ok(format!(
-            "<w:p><w:r><w:drawing><wp:inline xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{w}\" cy=\"{h}\"/><wp:docPr id=\"{pic_id}\" name=\"Picture {pic_id}\" descr=\"{alt}\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:nvPicPr><pic:cNvPr id=\"{pic_id}\" name=\"Picture {pic_id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"{rel}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+            "<w:p>{ppr_xml}<w:r><w:drawing><wp:inline xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{w}\" cy=\"{h}\"/><wp:docPr id=\"{pic_id}\" name=\"Picture {pic_id}\" descr=\"{alt}\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:nvPicPr><pic:cNvPr id=\"{pic_id}\" name=\"Picture {pic_id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"{rel}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
         ))
     }
 

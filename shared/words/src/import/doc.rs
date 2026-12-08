@@ -188,7 +188,7 @@ impl Chp {
                 0x0835 => self.b = toggle(b0, self.b),
                 0x0836 => self.i = toggle(b0, self.i),
                 0x2A3E => self.u = b0 != 0,
-                0x4A43 => self.hps = u16_at(v, 0).unwrap_or(20) as u32,
+                0x4A43 | 0x4A61 => self.hps = u16_at(v, 0).unwrap_or(20) as u32,
                 0x2A42 => self.color = ICO.get(b0 as usize).filter(|c| !c.is_empty()).map(|c| c.to_string()),
                 0x6870 => {
                     self.color = if v.get(3) == Some(&0xFF) {
@@ -225,11 +225,13 @@ struct Pap {
     jc: Option<u8>,
     line: Option<u32>,
     exact_line: bool,
+    exact_twips: i16,
     before: Option<i32>,
     after: Option<i32>,
     left: Option<i32>,
     right: Option<i32>,
     first: Option<i32>,
+    page_break_before: bool,
     in_table: bool,
     ttp: bool,
     inner_ttp: bool,
@@ -240,6 +242,72 @@ struct Pap {
     edges: Vec<i16>,
     /// Each cell's merge flags from its TC (the first bits of TCGRF): `horzMerge` in bits 0–1, `vertMerge` in bits 5–6.
     merges: Vec<u16>,
+    /// Each cell's borders from its TC (top, left, bottom, right).
+    cell_borders: Vec<[Option<DocBrc>; 4]>,
+    /// Each row's table borders (`sprmTTableBorders` / `sprmTTableBorders80`): top, left, bottom, right, insideH/V.
+    table_borders: [Option<DocBrc>; 6],
+    has_table_borders: bool,
+    table_jc: Option<u8>,
+    cell_fills: Vec<Option<[u8; 3]>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DocBrc {
+    kind: u8,
+    width_eighths: u8,
+    rgb: Option<[u8; 3]>,
+}
+
+impl DocBrc {
+    fn from_brc80(raw: u32) -> Option<Self> {
+        let width_eighths = (raw & 0xFF) as u8;
+        let kind = ((raw >> 8) & 0xFF) as u8;
+        let ico = ((raw >> 16) & 0xFF) as usize;
+        if kind == 0 || kind == 0xFF {
+            return Some(DocBrc { kind: 0, width_eighths: 0, rgb: None });
+        }
+        let rgb = ICO.get(ico).and_then(|hex| {
+            if hex.is_empty() {
+                None
+            } else {
+                let v = u32::from_str_radix(hex, 16).ok()?;
+                Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+            }
+        });
+        Some(DocBrc { kind, width_eighths, rgb })
+    }
+
+    fn from_brc(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 8 {
+            return None;
+        }
+        let cv = u32_at(raw, 0)?;
+        let width_eighths = raw[4];
+        let kind = raw[5];
+        if kind == 0 || kind == 0xFF {
+            return Some(DocBrc { kind: 0, width_eighths: 0, rgb: None });
+        }
+        let rgb = if cv == 0xFF00_0000 || raw[3] == 0xFF { None } else { Some([raw[0], raw[1], raw[2]]) };
+        Some(DocBrc { kind, width_eighths, rgb })
+    }
+
+    fn xml(self, tag: &str) -> String {
+        if self.kind == 0 {
+            return format!("<{tag} w:val=\"none\"/>");
+        }
+        let val = match self.kind {
+            3 => "double",
+            6 => "dotted",
+            7 => "dashed",
+            _ => "single",
+        };
+        let sz = self.width_eighths.max(1);
+        let color = match self.rgb {
+            Some([r, g, b]) => format!("{r:02X}{g:02X}{b:02X}"),
+            None => "auto".into(),
+        };
+        format!("<{tag} w:val=\"{val}\" w:sz=\"{sz}\" w:space=\"0\" w:color=\"{color}\"/>")
+    }
 }
 
 impl Pap {
@@ -252,14 +320,22 @@ impl Pap {
                 0x6412 => {
                     let line = i16_at(v, 0).unwrap_or(240);
                     let mult = i16_at(v, 2).unwrap_or(1);
-                    self.exact_line = mult == 0;
-                    self.line = (mult == 1 && line > 0).then_some(line as u32);
+                    if mult == 0 {
+                        self.exact_line = true;
+                        self.exact_twips = line;
+                        self.line = None;
+                    } else {
+                        self.exact_line = false;
+                        self.exact_twips = 0;
+                        self.line = (line > 0).then_some(line as u32);
+                    }
                 }
                 0xA413 => self.before = Some(u16_at(v, 0).unwrap_or(0) as i32),
                 0xA414 => self.after = Some(u16_at(v, 0).unwrap_or(0) as i32),
                 0x840F | 0x845E => self.left = Some(i16v()),
                 0x840E | 0x845D => self.right = Some(i16v()),
                 0x8411 | 0x8460 => self.first = Some(i16v()),
+                0x2407 => self.page_break_before = b0 != 0,
                 0x2416 => self.in_table = b0 != 0,
                 0x2417 => self.ttp = b0 != 0,
                 0x244C => self.inner_ttp = b0 != 0,
@@ -287,6 +363,87 @@ impl Pap {
                     self.edges = (0..=cells).map_while(|c| i16_at(v, 1 + c * 2)).collect();
                     let tc_at = 1 + (cells + 1) * 2;
                     self.merges = (0..cells).map(|c| u16_at(v, tc_at + c * 20).unwrap_or(0)).collect();
+                    self.cell_borders = (0..cells)
+                        .map(|c| {
+                            let base = tc_at + c * 20 + 4;
+                            [
+                                u32_at(v, base).and_then(DocBrc::from_brc80),
+                                u32_at(v, base + 4).and_then(DocBrc::from_brc80),
+                                u32_at(v, base + 8).and_then(DocBrc::from_brc80),
+                                u32_at(v, base + 12).and_then(DocBrc::from_brc80),
+                            ]
+                        })
+                        .collect();
+                }
+                0x5400 | 0x548A => self.table_jc = Some((u16_at(v, 0).unwrap_or(0) & 0xFF) as u8),
+                0xD605 => {
+                    // sprmTTableBorders80: 6 Brc80 (24 bytes)
+                    if v.len() >= 24 {
+                        for idx in 0..6 {
+                            self.table_borders[idx] = u32_at(v, idx * 4).and_then(DocBrc::from_brc80);
+                        }
+                        self.has_table_borders = true;
+                    }
+                }
+                0xD613 => {
+                    // sprmTTableBorders: 6 Brc (48 bytes)
+                    if v.len() >= 48 {
+                        for idx in 0..6 {
+                            self.table_borders[idx] = DocBrc::from_brc(&v[idx * 8..(idx + 1) * 8]);
+                        }
+                        self.has_table_borders = true;
+                    }
+                }
+                0xD62F => {
+                    // sprmTSetBrc: first (u8), lim (u8), grfbrc (u8), brc (8 bytes)
+                    if v.len() >= 11 {
+                        let first = v[0] as usize;
+                        let lim = v[1] as usize;
+                        let grfbrc = v[2];
+                        let brc = DocBrc::from_brc(&v[3..11]);
+                        if self.cell_borders.len() < lim {
+                            self.cell_borders.resize(lim, [None; 4]);
+                        }
+                        for cell_bdr in self.cell_borders.iter_mut().take(lim).skip(first) {
+                            if grfbrc & 0x01 != 0 {
+                                cell_bdr[0] = brc;
+                            }
+                            if grfbrc & 0x02 != 0 {
+                                cell_bdr[1] = brc;
+                            }
+                            if grfbrc & 0x04 != 0 {
+                                cell_bdr[2] = brc;
+                            }
+                            if grfbrc & 0x08 != 0 {
+                                cell_bdr[3] = brc;
+                            }
+                        }
+                    }
+                }
+                0xD612 | 0xD670 => {
+                    // sprmTDefTableShd / sprmTDefTableShdRaw: 10-byte SHD entries (cvFore[4], cvBack[4], ipat[2])
+                    let fills: Vec<Option<[u8; 3]>> = v
+                        .chunks_exact(10)
+                        .map(|ch| {
+                            let cv_back = &ch[4..8];
+                            if cv_back[3] != 0xFF && u32_at(cv_back, 0) != Some(0xFF00_0000) {
+                                Some([cv_back[0], cv_back[1], cv_back[2]])
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if op == 0xD612 || self.cell_fills.is_empty() {
+                        self.cell_fills = fills;
+                    } else {
+                        for (idx, fill) in fills.into_iter().enumerate() {
+                            if idx >= self.cell_fills.len() {
+                                self.cell_fills.push(fill);
+                            } else if fill.is_some() {
+                                self.cell_fills[idx] = fill;
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -616,6 +773,8 @@ pub fn read(bytes: &[u8]) -> Option<Imported> {
     let mut fields: Vec<(bool, String)> = Vec::new();
     let mut pending: Vec<u16> = Vec::new();
     let mut pending_look = Look::default();
+    let mut pending_page_break = false;
+    let mut next_para_page_break = false;
     // the paragraph the next characters belong to: where it ends, and its style
     let mut para_to: Option<(usize, u16)> = None;
     for at in 0..main {
@@ -624,6 +783,7 @@ pub fn read(bytes: &[u8]) -> Option<Imported> {
         let prm = prm_grpprl(piece.prm, &prcs);
         // the paragraph this character belongs to: its mark decides
         if c == 0x0C && !section_marks.contains(&at) {
+            pending_page_break = true;
             continue;
         }
         if c == 0x0D || c == 0x07 || c == 0x0C {
@@ -635,7 +795,21 @@ pub fn read(bytes: &[u8]) -> Option<Imported> {
             if let Some(g) = prm {
                 pap.apply(g);
             }
-            let look = r.para_look(istd, &pap);
+            let mut look = r.para_look(istd, &pap);
+            if std::mem::take(&mut next_para_page_break) {
+                look.page_break = true;
+            }
+            let had_br = std::mem::take(&mut pending_page_break);
+            if c == 0x0C {
+                next_para_page_break = true;
+            }
+            if had_br {
+                if !r.sink.has_words() {
+                    look.page_break = true;
+                } else {
+                    next_para_page_break = true;
+                }
+            }
             if pap.itap > 1 {
                 lack!(r.sink);
             }
@@ -645,6 +819,49 @@ pub fn read(bytes: &[u8]) -> Option<Imported> {
                     if pap.edges.len() > 1 {
                         r.sink.row_edges(pap.edges.iter().map(|e| i64::from(*e)).collect());
                         r.sink.row_shapes(pap.merges.iter().map(|f| merge_shape(*f)).collect());
+                    }
+                    match pap.table_jc {
+                        Some(1) => r.sink.table_jc("center"),
+                        Some(2) => r.sink.table_jc("right"),
+                        _ => {}
+                    }
+                    if pap.has_table_borders {
+                        let tags = ["w:top", "w:left", "w:bottom", "w:right", "w:insideH", "w:insideV"];
+                        let bdr: String =
+                            tags.iter().zip(&pap.table_borders).filter_map(|(t, b)| b.map(|b| b.xml(t))).collect();
+                        if !bdr.is_empty() {
+                            r.sink.table_borders(format!("<w:tblBorders>{bdr}</w:tblBorders>"));
+                        }
+                    }
+                    let cell_count = pap.cell_borders.len().max(pap.cell_fills.len()).max(pap.merges.len());
+                    if cell_count > 0 {
+                        let tags = ["w:top", "w:left", "w:bottom", "w:right"];
+                        let list: Vec<String> = (0..cell_count)
+                            .map(|c| {
+                                let mut tcpr = String::new();
+                                if let Some(cb) = pap.cell_borders.get(c) {
+                                    let inner: String =
+                                        tags.iter().zip(cb).filter_map(|(t, b)| b.map(|b| b.xml(t))).collect();
+                                    if !inner.is_empty() {
+                                        tcpr.push_str(&format!("<w:tcBorders>{inner}</w:tcBorders>"));
+                                    }
+                                }
+                                if let Some(Some([red, green, blue])) = pap.cell_fills.get(c) {
+                                    tcpr.push_str(&format!(
+                                        "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{red:02X}{green:02X}{blue:02X}\"/>"
+                                    ));
+                                }
+                                match pap.merges.get(c).map(|f| (f >> 7) & 3) {
+                                    Some(1) => tcpr.push_str("<w:vAlign w:val=\"center\"/>"),
+                                    Some(2) => tcpr.push_str("<w:vAlign w:val=\"bottom\"/>"),
+                                    _ => {}
+                                }
+                                tcpr
+                            })
+                            .collect();
+                        if list.iter().any(|s| !s.is_empty()) {
+                            r.sink.row_cell_tcpr(list);
+                        }
                     }
                     r.sink.end_row()
                 }
@@ -826,7 +1043,13 @@ impl Doc {
         if let Some(c) = self.style_chp.get(&istd) {
             return c.clone();
         }
-        let mut chp = Chp { hps: 20, ..Default::default() };
+        let mut chp = Chp { hps: 21, ..Default::default() };
+        // Style 0 (Normal) holds document defaults when istd > 0 doesn't inherit from it explicitly.
+        if istd != 0 && !self.chain(istd).iter().any(|s| s.sti == 0) {
+            if let Some(Some(normal)) = self.styles.first() {
+                chp.apply(&normal.chpx);
+            }
+        }
         for s in self.chain(istd) {
             chp.apply(&s.chpx);
         }
@@ -887,11 +1110,13 @@ impl Doc {
                 _ => None,
             },
             line: if pap.exact_line { None } else { Some(pap.line.unwrap_or(240)) },
+            line_twips: if pap.exact_line && pap.exact_twips != 0 { Some(pap.exact_twips) } else { None },
             before: Some(pap.before.unwrap_or(0)),
             after: Some(pap.after.unwrap_or(0)),
             left: pap.left,
             right: pap.right,
             first: pap.first,
+            page_break: pap.page_break_before,
             list,
         }
     }
@@ -1020,5 +1245,33 @@ mod tests {
     fn field_codes_are_not_seen() {
         let s: Vec<u16> = "a\u{13} PAGE \u{14}3\u{15}b".encode_utf16().collect();
         assert_eq!(visible(&s), "a3b");
+    }
+
+    #[test]
+    fn row_sprms_preserve_alignment_borders_shading_and_valign() {
+        // sprmTDefTable with 2 cells, cell 0 bottom-aligned (valign = 2 -> bits 7..8 = 2 << 7)
+        let mut operand = vec![2u8];
+        for e in [0i16, 2000, 6000] {
+            operand.extend(e.to_le_bytes());
+        }
+        let mut tc0 = [0u8; 20];
+        tc0[1] = 0x01; // 2 << 7 = 0x0100 -> high byte = 0x01
+        operand.extend(tc0);
+        operand.extend([0u8; 20]);
+        let mut g = vec![0x08, 0xD6];
+        g.extend(((operand.len() + 1) as u16).to_le_bytes());
+        g.extend(&operand);
+        // sprmTJc = 1 (center)
+        g.extend([0x00, 0x54, 0x01, 0x00]);
+        // sprmTSetBrc: cell 1..2, bottom border (0x04), solid black (#000000) width=6
+        g.extend([0x2F, 0xD6, 11, 1, 2, 0x04, 0, 0, 0, 0, 6, 1, 0, 0]);
+        // sprmTDefTableShd: cell 0 background #E8EEF5
+        g.extend([0x12, 0xD6, 10, 0, 0, 0, 0xFF, 0xE8, 0xEE, 0xF5, 0x00, 0, 0]);
+        let mut pap = Pap::default();
+        pap.apply(&g);
+        assert_eq!(pap.table_jc, Some(1));
+        assert_eq!((pap.merges[0] >> 7) & 3, 2);
+        assert_eq!(pap.cell_borders[1][2], Some(DocBrc { kind: 1, width_eighths: 6, rgb: Some([0, 0, 0]) }));
+        assert_eq!(pap.cell_fills, vec![Some([0xE8, 0xEE, 0xF5])]);
     }
 }

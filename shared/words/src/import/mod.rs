@@ -118,11 +118,13 @@ pub(crate) struct ParaLook {
     pub heading: Option<u32>,
     pub align: Option<&'static str>,
     pub line: Option<u32>,
+    pub line_twips: Option<i16>,
     pub before: Option<i32>,
     pub after: Option<i32>,
     pub left: Option<i32>,
     pub right: Option<i32>,
     pub first: Option<i32>,
+    pub page_break: bool,
     pub list: Option<(&'static str, u32, u32)>,
 }
 
@@ -131,13 +133,17 @@ impl ParaLook {
         p.style = self.heading.filter(|l| (1..=3).contains(l)).map(|l| format!("h{l}"));
         p.align = self.align.map(str::to_string);
         p.line = self.line.filter(|l| *l > 0 && *l <= 2400);
+        p.page_break = self.page_break;
         let mut ppr = String::new();
-        if self.before.is_some() || self.after.is_some() {
-            ppr.push_str(&format!(
-                "<w:spacing w:before=\"{}\" w:after=\"{}\"/>",
-                self.before.unwrap_or(0).clamp(0, 31680),
-                self.after.unwrap_or(0).clamp(0, 31680)
-            ));
+        if self.before.is_some() || self.after.is_some() || self.line_twips.is_some() {
+            let b = self.before.unwrap_or(0).clamp(0, 31680);
+            let a = self.after.unwrap_or(0).clamp(0, 31680);
+            let l = match self.line_twips {
+                Some(t) if t < 0 => format!(" w:line=\"{}\" w:lineRule=\"exact\"", (-t).clamp(1, 31680)),
+                Some(t) if t > 0 => format!(" w:line=\"{}\" w:lineRule=\"atLeast\"", t.clamp(1, 31680)),
+                _ => String::new(),
+            };
+            ppr.push_str(&format!("<w:spacing w:before=\"{b}\" w:after=\"{a}\"{l}/>"));
         }
         let ind = [("w:left", self.left), ("w:right", self.right)]
             .iter()
@@ -151,6 +157,9 @@ impl ParaLook {
         // a list brings its own indents
         if (!ind.is_empty() || !first.is_empty()) && self.list.is_none() {
             ppr.push_str(&format!("<w:ind{ind}{first}/>"));
+        }
+        if self.page_break {
+            ppr.push_str("<w:pageBreakBefore/>");
         }
         p.ppr = ppr;
         // a new list in the Word file has one kind at every level, so bullets and numbers inside one list go apart;
@@ -391,7 +400,8 @@ fn laid_out(sink: &mut Sink, rows: Vec<Row>, spots: &[Vec<Spot>], widths: Option
             }
             cell.colspan = s.cols as u32;
             cell.rowspan = s.rows as u32;
-            cell.tcpr = width(s.col, s.cols);
+            let w_tag = width(s.col, s.cols);
+            cell.tcpr = if cell.tcpr.is_empty() { w_tag } else { format!("{w_tag}{}", cell.tcpr) };
             if cell.paras.is_empty() {
                 cell.paras.push(Para::default());
             }
@@ -434,7 +444,12 @@ fn laid_out(sink: &mut Sink, rows: Vec<Row>, spots: &[Vec<Spot>], widths: Option
         _ => {
             // without a width for every column, no cell gets one either: Word shares the page between them
             for cell in out.iter_mut().flat_map(|r| r.cells.iter_mut()) {
-                cell.tcpr.clear();
+                if let Some(rest) = cell.tcpr.strip_prefix("<w:tcW ") {
+                    if let Some(end) = rest.find("/>") {
+                        cell.tcpr = rest[end + 2..].to_string();
+                        continue;
+                    }
+                }
             }
             String::new()
         }
@@ -464,6 +479,14 @@ pub(crate) struct Sink {
     pending_shapes: Vec<Shape>,
     /// Column widths given once for the whole table being filled.
     table_widths: Option<Vec<u32>>,
+    /// Table borders XML (`<w:tblBorders>...</w:tblBorders>`) collected from the file.
+    pending_tblpr: String,
+    /// Table horizontal alignment (`"center"` or `"right"`).
+    pending_tbl_jc: Option<&'static str>,
+    /// True if any cell in the current table carries explicit `tcPr` overrides.
+    has_cell_tcpr: bool,
+    /// Per-cell extra `tcPr` XML for the row being filled (e.g. `<w:tcBorders>`).
+    pending_cell_tcpr: Vec<String>,
 }
 
 impl Sink {
@@ -549,11 +572,35 @@ impl Sink {
         self.table_widths = Some(widths);
     }
 
+    pub fn table_borders(&mut self, borders_xml: String) {
+        if self.pending_tblpr.is_empty() && !borders_xml.is_empty() {
+            self.pending_tblpr = borders_xml;
+        }
+    }
+
+    pub fn table_jc(&mut self, jc: &'static str) {
+        if self.pending_tbl_jc.is_none() {
+            self.pending_tbl_jc = Some(jc);
+        }
+    }
+
+    pub fn row_cell_tcpr(&mut self, list: Vec<String>) {
+        self.pending_cell_tcpr = list;
+    }
+
     pub fn end_row(&mut self) {
         if !self.cell_paras.is_empty() || self.has_words() {
             self.end_cell(&ParaLook::default());
         }
         let cells = std::mem::take(&mut self.cells);
+        let cell_tcpr = std::mem::take(&mut self.pending_cell_tcpr);
+        let mut cells = cells;
+        for (c, extra) in cells.iter_mut().zip(cell_tcpr) {
+            if !extra.is_empty() {
+                c.tcpr.push_str(&extra);
+                self.has_cell_tcpr = true;
+            }
+        }
         let edges = self.pending_edges.take();
         let shapes = std::mem::take(&mut self.pending_shapes);
         if !cells.is_empty() {
@@ -575,6 +622,9 @@ impl Sink {
         let edges = std::mem::take(&mut self.row_edges);
         let shapes = std::mem::take(&mut self.row_shapes);
         let table_widths = self.table_widths.take();
+        let tbl_borders = std::mem::take(&mut self.pending_tblpr);
+        let tbl_jc = self.pending_tbl_jc.take();
+        let has_cell_tcpr = std::mem::take(&mut self.has_cell_tcpr);
         if self.rows.is_empty() {
             return;
         }
@@ -588,7 +638,20 @@ impl Sink {
             spots = placed;
         }
         let (rows, grid) = laid_out(self, rows, &spots, widths.as_deref());
-        self.blocks.push(Block::Table { id: None, rows, tblpr: String::new(), grid });
+        let tblpr = if tbl_borders.is_empty() && tbl_jc.is_none() && !has_cell_tcpr {
+            String::new()
+        } else {
+            let total_w = widths
+                .as_ref()
+                .map(|w| w.iter().sum::<u32>())
+                .filter(|t| *t > 0)
+                .map(|t| format!("<w:tblW w:w=\"{t}\" w:type=\"dxa\"/>"))
+                .unwrap_or_else(|| "<w:tblW w:w=\"5000\" w:type=\"pct\"/>".into());
+            let jc_xml = tbl_jc.map(|j| format!("<w:jc w:val=\"{j}\"/>")).unwrap_or_default();
+            let layout_xml = if widths.is_some() { "<w:tblLayout w:type=\"fixed\"/>" } else { "" };
+            format!("{total_w}{jc_xml}{tbl_borders}{layout_xml}")
+        };
+        self.blocks.push(Block::Table { id: None, rows, tblpr, grid });
     }
 
     /// A picture is a block of its own: words before it end their paragraph there. Inside a table it can't be shown.
@@ -609,6 +672,11 @@ impl Sink {
         self.runs.clear();
         let src = format!("data:{mime};base64,{}", base64(bytes));
         let size = |v: Option<u32>| v.filter(|v| *v > 0 && *v < 20000);
+        let ppr = match look.align {
+            Some("center") => "<w:jc w:val=\"center\"/>".into(),
+            Some("right") => "<w:jc w:val=\"right\"/>".into(),
+            _ => String::new(),
+        };
         self.blocks.push(Block::Image {
             id: None,
             rel: None,
@@ -616,6 +684,7 @@ impl Sink {
             alt: String::new(),
             width: size(width),
             height: size(height),
+            ppr,
         });
         self.had_picture = true;
     }
@@ -628,8 +697,10 @@ impl Sink {
             self.end_para(look, false);
         }
         // a document that ends with an empty paragraph after its last words: Word's own last mark, not content
-        while matches!(self.blocks.last(), Some(Block::Para(p)) if p.runs.is_empty() && p.list.is_none() && p.style.is_none())
-            && self.blocks.len() > 1
+        while matches!(
+            self.blocks.last(),
+            Some(Block::Para(p)) if p.runs.is_empty() && p.list.is_none() && p.style.is_none() && !p.page_break
+        ) && self.blocks.len() > 1
         {
             self.blocks.pop();
         }

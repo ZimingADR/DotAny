@@ -8,6 +8,7 @@ import { setImageResolver } from './schema.js';
 import { baseName, dirOf, isAbsolute, isRemotePath, joinPath, onSameShare } from '@dotany/web/paths.js';
 import { parseMarkdown, serializeMarkdown, parseText, serializeText } from './markdown.js';
 import { blocksToDoc, docToBlocks, assignListNumbers, commentsOf } from './docx-view.js';
+import { setWordContext } from './word-layout.js';
 import { view, showDoc, motion, setPaged, resetBar } from './doc-editor.js';
 import { createArtView } from './art-view.js';
 import {
@@ -384,6 +385,7 @@ function presentWord(r) {
   setRootKind();
   app.refreshSaveFormats();
   cur.nextComment = r.next_comment || 0;
+  setWordContext(r.layout || null, r.extras || []);
   showDoc(blocksToDoc(r.blocks, T, r.comments || []));
   app.comments.reset(cur.nextComment);
   view.focus();
@@ -459,6 +461,7 @@ async function present(r) {
   app.setKind(kind);
   setRootKind();
   app.refreshSaveFormats();
+  setWordContext(null, []);
   if (kind === 'md' || kind === 'txt') {
     if (parsed) {
       cur.sources = parsed.sources;

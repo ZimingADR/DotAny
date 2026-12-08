@@ -15,11 +15,13 @@
 //! If a promise can't be kept for the whole file, it opens read-only: Save As copies it exactly.
 
 mod comments;
+mod layout;
 mod package;
 mod write;
 pub mod xml;
 
 pub use comments::{Comment, CommentIn};
+pub use layout::{Borders, Layout, PageLayout, ParaStyle, RunStyle, TableConditional, TableStyle};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 pub use write::{Prepared, data_url};
@@ -81,6 +83,9 @@ pub struct Para {
     /// The words of this paragraph that comments are on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<Span>,
+    /// This paragraph carries a hard page break (`w:br w:type="page"` or `w:pageBreakBefore`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub page_break: bool,
 }
 
 /// Part of a paragraph a comment is on, in characters: from `from` up to `to`. A comment over several paragraphs has
@@ -201,6 +206,8 @@ pub enum Block {
         width: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height: Option<u32>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        ppr: String,
     },
     Locked {
         id: u32,
@@ -212,6 +219,10 @@ pub enum Block {
         style: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rows: Vec<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        page_break: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        ppr: String,
     },
 }
 
@@ -232,6 +243,9 @@ pub struct Opened {
     pub comments: Vec<Comment>,
     /// The lowest number a new comment can take.
     pub next_comment: u32,
+    /// Extracted page, style, and theme layout metadata for rendering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Layout>,
 }
 
 // ---------- what we remember about the file ----------
@@ -381,7 +395,8 @@ pub fn open(bytes: Vec<u8>) -> Result<(Docx, Opened), OpenError> {
     docx.read_only = read_only.clone();
     let extras = docx.extras.clone();
     let next_comment = docx.comments.next_id();
-    Ok((docx, Opened { blocks, extras, read_only, has_locked, source: None, comments: shown, next_comment }))
+    let layout = layout::extract(&docx.bytes, &root, &blocks);
+    Ok((docx, Opened { blocks, extras, read_only, has_locked, source: None, comments: shown, next_comment, layout }))
 }
 
 /// A blank document, with only what a blank document needs.
@@ -560,10 +575,17 @@ impl Reading<'_> {
                         return (block.clone(), plain(Some(block), el.attrs.clone(), anchors));
                     }
                 }
-                let text = visible_text(el, self.src);
                 let style = self.heading_style(el);
+                let text = visible_text(el, self.src);
                 let kind = if text.is_empty() && el.has_deep("w:drawing") { "picture" } else { "paragraph" };
-                let block = Block::Locked { id, kind: kind.into(), text, style, rows: Vec::new() };
+                let has_break = el.child("w:pPr").is_some_and(|p| p.child("w:pageBreakBefore").is_some())
+                    || el.els().any(|r| {
+                        r.name == "w:r"
+                            && r.els().any(|c| c.name == "w:br" && c.attr("w:type").as_deref() == Some("page"))
+                    });
+                let ppr = el.child("w:pPr").map(|p| p.inner(self.src).to_string()).unwrap_or_default();
+                let block =
+                    Block::Locked { id, kind: kind.into(), text, style, rows: Vec::new(), page_break: has_break, ppr };
                 (block, Stored { is_locked: true, ..plain(None, String::new(), Vec::new()) })
             }
             "w:tbl" => {
@@ -578,12 +600,28 @@ impl Reading<'_> {
                     .filter(|e| e.name == "w:tr")
                     .map(|tr| tr.els().filter(|c| c.name == "w:tc").map(|c| visible_lines(c, self.src)).collect())
                     .collect();
-                let block = Block::Locked { id, kind: "table".into(), text: String::new(), style: None, rows };
+                let block = Block::Locked {
+                    id,
+                    kind: "table".into(),
+                    text: String::new(),
+                    style: None,
+                    rows,
+                    page_break: false,
+                    ppr: String::new(),
+                };
                 (block, Stored { is_locked: true, ..plain(None, String::new(), Vec::new()) })
             }
             _ => {
                 let text = visible_lines(el, self.src);
-                let block = Block::Locked { id, kind: "other".into(), text, style: None, rows: Vec::new() };
+                let block = Block::Locked {
+                    id,
+                    kind: "other".into(),
+                    text,
+                    style: None,
+                    rows: Vec::new(),
+                    page_break: false,
+                    ppr: String::new(),
+                };
                 (block, Stored { is_locked: true, ..plain(None, String::new(), Vec::new()) })
             }
         }
@@ -597,6 +635,7 @@ impl Reading<'_> {
     /// A paragraph holding one inline picture and nothing else.
     fn image(&self, p: &El, id: u32) -> Option<Block> {
         let mut pic = None;
+        let mut has_page_break = false;
         for k in &p.kids {
             let Node::El(e) = k else { continue };
             match e.name.as_str() {
@@ -610,6 +649,7 @@ impl Reading<'_> {
                         match c.name.as_str() {
                             // Word puts its last page-break mark in the first run of a page, picture or not
                             "w:rPr" | "w:lastRenderedPageBreak" => {}
+                            "w:br" if c.attr("w:type").as_deref() == Some("page") => has_page_break = true,
                             "w:drawing" if pic.is_none() => pic = Some(c),
                             _ => return None,
                         }
@@ -618,6 +658,9 @@ impl Reading<'_> {
                 "w:proofErr" => {}
                 _ => return None,
             }
+        }
+        if has_page_break {
+            return None;
         }
         let drawing = pic?;
         let inline = drawing.child("wp:inline")?;
@@ -629,7 +672,17 @@ impl Reading<'_> {
         }
         let alt =
             inline.child("wp:docPr").and_then(|d| d.attr("descr").or_else(|| d.attr("title"))).unwrap_or_default();
-        Some(Block::Image { id: Some(id), rel: Some(rel), src: None, alt, width: None, height: None })
+        let dims = inline.child("wp:extent").and_then(|ex| {
+            let cx = ex.attr("cx").and_then(|v| v.parse::<u64>().ok())?;
+            let cy = ex.attr("cy").and_then(|v| v.parse::<u64>().ok())?;
+            Some(((cx as f64 / 9525.0).round() as u32, (cy as f64 / 9525.0).round() as u32))
+        });
+        let (width, height) = match dims {
+            Some((w, h)) if w > 0 && h > 0 => (Some(w), Some(h)),
+            _ => (None, None),
+        };
+        let ppr = p.child("w:pPr").map(|e| e.inner(self.src).to_string()).unwrap_or_default();
+        Some(Block::Image { id: Some(id), rel: Some(rel), src: None, alt, width, height, ppr })
     }
 
     fn extra_id(&mut self, raw: String) -> Option<usize> {
@@ -687,7 +740,10 @@ impl Reading<'_> {
             match e.name.as_str() {
                 "w:sectPr" | "w:pPrChange" => return None,
                 "w:pStyle" => match val.as_deref().and_then(|v| self.styles.heading_of.get(v)) {
-                    Some(l) => para.style = Some(format!("h{l}")),
+                    Some(l) => {
+                        para.style = Some(format!("h{l}"));
+                        extra.push_str(e.raw(self.src));
+                    }
                     None => extra.push_str(e.raw(self.src)),
                 },
                 "w:jc" => match val.as_deref() {
@@ -740,6 +796,10 @@ impl Reading<'_> {
         para.id = Some(id);
         let mut anchors = Vec::new();
         let mut offset = 0usize;
+        let mut has_page_break = p
+            .child("w:pPr")
+            .and_then(|ppr| ppr.child("w:pageBreakBefore"))
+            .is_some_and(|e| !matches!(e.attr("w:val").as_deref(), Some("0") | Some("false") | Some("off")));
         for k in &p.kids {
             let Node::El(e) = k else { continue };
             match e.name.as_str() {
@@ -781,7 +841,13 @@ impl Reading<'_> {
                             {
                                 run.t.push('\n')
                             }
-                            "w:br" | "w:commentReference" => quiet_run = true,
+                            "w:br" => {
+                                if c.attr("w:type").as_deref() == Some("page") {
+                                    has_page_break = true;
+                                }
+                                quiet_run = true;
+                            }
+                            "w:commentReference" => quiet_run = true,
                             _ => return None,
                         }
                     }
@@ -805,6 +871,7 @@ impl Reading<'_> {
                 _ => return None,
             }
         }
+        para.page_break = has_page_break;
         Some((para, anchors))
     }
 
